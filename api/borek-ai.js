@@ -86,6 +86,15 @@ export default async function handler(req, res) {
             payload.generationConfig.responseMimeType = 'application/json';
         }
 
+        // Lite modely nechtějí staré nastavení thinkingBudget (vrací 400 "invalid argument"),
+        // mají vlastní, defaultně minimální přemýšlení. Tak jim ho prostě nepošleme.
+        const payloadProModel = (model) => {
+            if (!/flash-lite/.test(model)) return payload;
+            const kopie = { ...payload, generationConfig: { ...payload.generationConfig } };
+            delete kopie.generationConfig.thinkingConfig;
+            return kopie;
+        };
+
         const zacatek = Date.now();
         const modely = [MODEL, ...ZALOZNI_MODELY];
         let response, data, pouzityModel = MODEL;
@@ -105,7 +114,7 @@ export default async function handler(req, res) {
                                 'Content-Type': 'application/json',
                                 'x-goog-api-key': apiKey
                             },
-                            body: JSON.stringify(payload),
+                            body: JSON.stringify(payloadProModel(model)),
                             signal: AbortSignal.timeout(12000)
                         }
                     );
@@ -120,7 +129,7 @@ export default async function handler(req, res) {
 
                 const msg = String(data && data.error && data.error.message || '');
                 const prejdeSamo = response.status === 429 || response.status >= 500;
-                const jenTentoModel = response.status === 404 || (response.status === 400 && /thinking/i.test(msg));
+                const jenTentoModel = response.status === 404 || response.status === 400;
 
                 console.error('borek-ai(web): ' + model + ' -> ' + response.status + ' (pokus ' + pokus + ')');
 
