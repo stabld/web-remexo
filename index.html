@@ -1175,6 +1175,8 @@
             chatMessages.scrollTop = chatMessages.scrollHeight;
         }
 
+        const chatHistorie = [];
+
         document.getElementById('chat-form').addEventListener('submit', async (e) => {
             e.preventDefault();
             const inputEl = document.getElementById('chat-input');
@@ -1184,8 +1186,14 @@
             inputEl.value = '';
             
             try {
-                const responseText = await callGeminiAPI([{ text: text }], 'chat');
-                appendMessage('borek', responseText.replace(cleanRegex, '').trim());
+                // Bořek si pamatuje posledních pár zpráv, ať neodpovídá pokaždé od nuly
+                const historie = chatHistorie.slice(-6)
+                    .map(z => (z.role === 'user' ? 'Uživatel: ' : 'Bořek: ') + z.text).join('\n');
+                const dotaz = historie ? `Dosavadní rozhovor:\n${historie}\n\nNová zpráva uživatele: ${text}` : text;
+                const responseText = await callGeminiAPI([{ text: dotaz }], 'chat');
+                const odpoved = responseText.replace(cleanRegex, '').trim();
+                chatHistorie.push({ role: 'user', text: text }, { role: 'borek', text: odpoved.slice(0, 600) });
+                appendMessage('borek', odpoved);
             } catch (e) {
                 appendMessage('borek', `⚠️ Jejda, něco se pokazilo: ${e.message}`);
             }
@@ -1262,6 +1270,8 @@
                 loading.classList.add('hidden');
                 
                 if (data.status === "question") {
+                    // Bořek si musí pamatovat, na co se už ptal, jinak se ptá dokola
+                    poptavkaHistoryText += `\nBořek se ptal: ${data.message}`;
                     appendPoptavkaChat('ai', data.message.replace(cleanRegex, ''));
                     replyArea.classList.remove('hidden');
                 } else if (data.status === "done") {
@@ -1304,7 +1314,7 @@
             const text = inputEl.value.trim();
             if (!text) return;
             appendPoptavkaChat('user', text);
-            poptavkaHistoryText += `\nUpřesnění od uživatele: ${text}`;
+            poptavkaHistoryText += `\nOdpověď uživatele: ${text}`;
             inputEl.value = '';
             await processPoptavka(poptavkaHistoryText);
         });
