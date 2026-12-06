@@ -1,6 +1,13 @@
 // Aktuální model. Seznam dostupných modelů: https://generativelanguage.googleapis.com/v1beta/models?key=TVUJ_KLIC
 const MODEL = 'gemini-3.5-flash';
 
+// Když je hlavní model přetížený (503 "high demand"), zkusíme další.
+// Každý model má vlastní kapacitu, takže nával na jednom většinou netrápí ostatní.
+const ZALOZNI_MODELY = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
+
+// Celkový rozpočet na volání AI, ať funkce nevisí donekonečna
+const MAX_CEKANI_MS = 22000;
+
 // AI občas vrátí JSON, ve kterém jsou uvnitř textu skutečná zalomení řádků
 // (např. popis závady s odrážkami). Takový JSON se nedá přečíst, tak ho tady srovnáme.
 function opravJson(raw) {
@@ -79,22 +86,60 @@ export default async function handler(req, res) {
             payload.generationConfig.responseMimeType = 'application/json';
         }
 
-        const response = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
-            {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-goog-api-key': apiKey
-                },
-                body: JSON.stringify(payload)
-            }
-        );
+        const zacatek = Date.now();
+        const modely = [MODEL, ...ZALOZNI_MODELY];
+        let response, data, pouzityModel = MODEL;
 
-        const data = await response.json();
+        zkousejModely:
+        for (let m = 0; m < modely.length; m++) {
+            const model = modely[m];
+            const pokusu = (m === 0 || m === modely.length - 1) ? 2 : 1;
+
+            for (let pokus = 1; pokus <= pokusu; pokus++) {
+                try {
+                    response = await fetch(
+                        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+                        {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'x-goog-api-key': apiKey
+                            },
+                            body: JSON.stringify(payload),
+                            signal: AbortSignal.timeout(12000)
+                        }
+                    );
+                    data = await response.json();
+                } catch (e) {
+                    response = { ok: false, status: 503 };
+                    data = { error: { message: String(e && e.name || e) } };
+                }
+
+                pouzityModel = model;
+                if (response.ok) break zkousejModely;
+
+                const msg = String(data && data.error && data.error.message || '');
+                const prejdeSamo = response.status === 429 || response.status >= 500;
+                const jenTentoModel = response.status === 404 || (response.status === 400 && /thinking/i.test(msg));
+
+                console.error('borek-ai(web): ' + model + ' -> ' + response.status + ' (pokus ' + pokus + ')');
+
+                if (!prejdeSamo && !jenTentoModel) break zkousejModely;
+                if (Date.now() - zacatek > MAX_CEKANI_MS) break zkousejModely;
+                if (jenTentoModel) break;
+                if (pokus < pokusu) await new Promise(r => setTimeout(r, 800));
+            }
+        }
 
         if (!response.ok) {
-            return res.status(response.status).json({ error: data.error?.message || 'Chyba od API' });
+            console.error('borek-ai(web): všechny modely selhaly, poslední ' + pouzityModel + ' ' + response.status + ': ' + String(data && data.error && data.error.message || '').slice(0, 200));
+            const pretizeno = response.status === 503 || response.status === 429 || response.status >= 500;
+            return res.status(pretizeno ? 503 : response.status).json({
+                error: pretizeno
+                    ? 'Bořek je zrovna zavalený, zkus to prosím za minutu.'
+                    : 'Bořkovi se něco nepovedlo. Zkus to prosím znovu.',
+                pretizeno: pretizeno
+            });
         }
 
         const candidate = data.candidates?.[0];
@@ -128,6 +173,7 @@ export default async function handler(req, res) {
         return res.status(200).json({ text });
 
     } catch (err) {
-        return res.status(500).json({ error: err.message });
+        console.error('borek-ai(web):', err);
+        return res.status(500).json({ error: 'Bořkovi se něco nepovedlo. Zkus to prosím znovu.' });
     }
 }

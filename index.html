@@ -1283,7 +1283,8 @@
                 }
             } catch (e) {
                 loading.classList.add('hidden');
-                alert(`Došlo k chybě: ${e.message}\nZkuste to prosím znovu.`);
+                console.error('Bořek:', e);
+                appendPoptavkaChat('ai', '⚠️ Bořek je zrovna zavalený. Zkus to prosím za minutu, tvůj text zůstal vyplněný.');
                 replyArea.classList.remove('hidden');
             } finally {
                 if (btnInitial) btnInitial.disabled = false;

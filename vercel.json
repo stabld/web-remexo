@@ -1,4 +1,7 @@
 {
+  "functions": {
+    "api/borek-ai.js": { "maxDuration": 30 }
+  },
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/$1" }
   ]
