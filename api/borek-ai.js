@@ -44,9 +44,125 @@ function opravJson(raw) {
     return vysledek;
 }
 
+
+// ---------------------------------------------------------------------------
+// ZABEZPEČENÍ
+// Endpoint je veřejný (web nemá přihlášení), takže si hlídáme sami:
+//  1) Prompty jsou tady na serveru. Klient jen řekne, jestli chce "chat" nebo
+//     "poptavka". Dřív si mohl kdokoliv poslat vlastní systémový prompt a používat
+//     náš klíč jako obecnou AI zdarma.
+//  2) Požadavek musí přijít z naší stránky (hlavička Origin).
+//  3) Omezení vstupu: počet částí, délka textu, počet a velikost fotek.
+//  4) Limit na IP adresu a celkový strop za hodinu. Paměť serverless funkce není
+//     sdílená mezi instancemi, takže je to nejlepší možné bez databáze (viz README
+//     nebo Vercel Firewall -> Rate limiting pro tvrdý limit).
+// ---------------------------------------------------------------------------
+const PROMPTY = {
+    chat: "Jsi Bořek, asistent platformy Remexo. Odpovídej stručně a česky. FAKTA: Remexo je platforma pro drobné domácí opravy, běží v pilotu v Olomouci a okolí (aplikace na app.remexo.cz). Zákazník vyfotí problém, Remexo z toho vytvoří poptávku a řemeslníci pošlou nabídky. Pro zákazníka zdarma, řemeslníci platí za poptávky, které jim Remexo doručí, bez provize ze zakázek (cenu zatím neoznámili, během pilotu ji upřesní a oznámí dopředu); prvních pět řemeslníků z Olomouce má Remexo zdarma navždy. Řemeslník zadá IČO, Remexo ho zkontroluje a ověřený profil má odznak; po dokončení zakázky se dává hodnocení. ZÁSADNÍ: platby přes platformu, úschova peněz (escrow) a pojištění zatím NEJSOU spuštěné - pokud se na ně někdo zeptá, řekni upřímně, že je připravujeme. Nikdy netvrď, že už fungují. Pokud uživatel popisuje problém v domácnosti, doporuč mu zadat poptávku v aplikaci na app.remexo.cz.",
+    poptavka: "Jsi Bořek, profesionální technik. Vytvoř zadání pro řemeslníka.\n" +
+    "ODPOVÍDEJ PŘESNĚ V TOMTO JSON FORMÁTU BEZ DALŠÍHO TEXTU KOLEM:\n" +
+    "Pokud se ptáš na detaily: {\"status\": \"question\", \"message\": \"tvoje otázka\"}\n" +
+    "Pokud máš vše: {\"status\": \"done\", \"nazev\": \"titulek\", \"kategorie\": \"POUZE JEDNA Z: Instalatérství, Elektrikář, Malíř, Tesař, Zámečník, Ostatní\", \"popis\": \"detailní popis\", \"nalehavost\": \"Vysoká/Střední/Nízká\", \"odhad_ceny\": \"cena Kč\", \"rada\": \"krátká rada\"}"
+};
+
+const POVOLENE_HOSTY = new Set(['remexo.cz', 'www.remexo.cz']);
+const MAX_CASTI = 6;
+const MAX_TEXT_ZNAKU = 6000;       // součet všech textových částí
+const MAX_FOTEK = 2;
+const MAX_FOTKA_ZNAKU = 4_000_000; // Vercel stejně pustí tělo jen do 4,5 MB
+const POVOLENE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
+
+const LIMIT_IP_OKNO_MS = 10 * 60 * 1000;
+const LIMIT_IP_POCET = 20;         // dotazů na IP za 10 minut
+const LIMIT_IP_DEN = 100;          // dotazů na IP za 24 hodin
+const LIMIT_CELKEM_HODINA = 600;   // dotazů na jednu instanci za hodinu (pojistka proti rozesílce z mnoha IP)
+
+const pocetPodleIp = new Map();    // ip -> pole časů dotazů
+let celkemOkno = { od: Date.now(), pocet: 0 };
+
+function povolenyPuvod(req) {
+    const origin = req.headers.origin || '';
+    if (!origin) return false;
+    try {
+        const host = new URL(origin).hostname;
+        if (POVOLENE_HOSTY.has(host)) return true;
+        // Náhledy nasazení na Vercelu (jen naše vlastní adresy)
+        const vercelHosty = [process.env.VERCEL_URL, process.env.VERCEL_BRANCH_URL].filter(Boolean);
+        return vercelHosty.includes(host);
+    } catch (e) {
+        return false;
+    }
+}
+
+function ipKlienta(req) {
+    const v = req.headers['x-vercel-forwarded-for'] || req.headers['x-forwarded-for'] || '';
+    return String(v).split(',')[0].trim() || (req.socket && req.socket.remoteAddress) || 'neznama';
+}
+
+// Vrací true, když je dotaz v limitu (a zapíše ho)
+function vLimitu(ip) {
+    const ted = Date.now();
+
+    if (ted - celkemOkno.od > 60 * 60 * 1000) celkemOkno = { od: ted, pocet: 0 };
+    if (celkemOkno.pocet >= LIMIT_CELKEM_HODINA) return false;
+
+    const casy = (pocetPodleIp.get(ip) || []).filter(t => ted - t < 24 * 60 * 60 * 1000);
+    const vOkne = casy.filter(t => ted - t < LIMIT_IP_OKNO_MS).length;
+    if (vOkne >= LIMIT_IP_POCET || casy.length >= LIMIT_IP_DEN) {
+        pocetPodleIp.set(ip, casy);
+        return false;
+    }
+
+    casy.push(ted);
+    pocetPodleIp.set(ip, casy);
+    celkemOkno.pocet++;
+
+    // Ať se mapa nenafukuje
+    if (pocetPodleIp.size > 5000) {
+        for (const [k, v] of pocetPodleIp) {
+            if (!v.length || ted - v[v.length - 1] > 24 * 60 * 60 * 1000) pocetPodleIp.delete(k);
+        }
+    }
+    return true;
+}
+
+// Ověří a očistí vstup. Vrací { contentParts } nebo { chyba }.
+function overVstup(parts) {
+    if (!Array.isArray(parts) || parts.length === 0 || parts.length > MAX_CASTI) {
+        return { chyba: 'Neplatný požadavek.' };
+    }
+    let znaku = 0, fotek = 0;
+    const contentParts = [];
+    for (const p of parts) {
+        const text = typeof p === 'string' ? p : (p && typeof p.text === 'string' ? p.text : null);
+        if (text !== null) {
+            znaku += text.length;
+            contentParts.push({ text });
+            continue;
+        }
+        const d = p && p.inlineData;
+        if (d && typeof d.data === 'string' && POVOLENE_MIME.has(String(d.mimeType).toLowerCase())) {
+            if (d.data.length > MAX_FOTKA_ZNAKU || !/^[A-Za-z0-9+/=\r\n]+$/.test(d.data)) {
+                return { chyba: 'Fotka je příliš velká nebo poškozená.' };
+            }
+            if (++fotek > MAX_FOTEK) return { chyba: 'Příliš mnoho fotek.' };
+            contentParts.push({ inline_data: { mime_type: String(d.mimeType).toLowerCase(), data: d.data } });
+            continue;
+        }
+        return { chyba: 'Neplatný požadavek.' };
+    }
+    if (znaku === 0 && fotek === 0) return { chyba: 'Neplatný požadavek.' };
+    if (znaku > MAX_TEXT_ZNAKU) return { chyba: 'Text je příliš dlouhý. Zkus ho zkrátit.' };
+    return { contentParts };
+}
+
 export default async function handler(req, res) {
     if (req.method !== 'POST') {
         return res.status(405).json({ error: 'Metoda není povolena' });
+    }
+
+    if (!povolenyPuvod(req)) {
+        return res.status(403).json({ error: 'Požadavek není povolen.' });
     }
 
     const apiKey = process.env.AI_MODEL_TOKEN;
@@ -54,23 +170,25 @@ export default async function handler(req, res) {
         return res.status(500).json({ error: 'API klíč není nastaven na serveru.' });
     }
 
-    try {
-        const { parts, systemPrompt, useJson } = req.body;
+    if (!vLimitu(ipKlienta(req))) {
+        res.setHeader('Retry-After', '600');
+        return res.status(429).json({ error: 'Moc dotazů za krátkou dobu. Zkus to prosím za chvíli.', pretizeno: false });
+    }
 
-        // Frontend posílá text i fotky rovnou ve formátu, kterému Gemini rozumí
-        const contentParts = (parts || []).map(p => {
-            if (typeof p === 'string') return { text: p };
-            if (p.text) return { text: p.text };
-            if (p.inlineData) {
-                return {
-                    inline_data: {
-                        mime_type: p.inlineData.mimeType,
-                        data: p.inlineData.data
-                    }
-                };
-            }
-            return null;
-        }).filter(Boolean);
+    try {
+        const telo = (req.body && typeof req.body === 'object') ? req.body : {};
+
+        // Režim určuje, který prompt se použije. Prompt od klienta se ignoruje.
+        // Starší otevřená stránka může poslat jen useJson, tak z něj režim odvodíme.
+        const rezim = telo.mode === 'poptavka' || telo.mode === 'chat'
+            ? telo.mode
+            : (telo.useJson === true ? 'poptavka' : 'chat');
+        const systemPrompt = PROMPTY[rezim];
+        const useJson = rezim === 'poptavka';
+
+        const vstup = overVstup(telo.parts);
+        if (vstup.chyba) return res.status(400).json({ error: vstup.chyba });
+        const contentParts = vstup.contentParts;
 
         const payload = {
             contents: [{ role: 'user', parts: contentParts }],
