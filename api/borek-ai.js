@@ -1,6 +1,10 @@
 // Aktuální model. Seznam dostupných modelů: https://generativelanguage.googleapis.com/v1beta/models?key=TVUJ_KLIC
 const MODEL = 'gemini-3.5-flash';
 
+// Jazyk odpovědí. Záložní (lite) modely mají tendenci psát hovorově ("abych moh").
+// Tohle pravidlo se přidává ke každému promptu na serveru, ať je styl všude stejný.
+const PRAVIDLO_JAZYKA = 'JAZYK: Piš spisovnou češtinou, bez hovorových a nespisovných tvarů a bez slangu (správně "mohl", "potřebuji", "chcete", ne "moh", "potřebuju"). Tykej, ale spisovně. Platí i pro všechny texty uvnitř JSON odpovědi (message, nazev, popis, rada).';
+
 // Když je hlavní model přetížený (503 "high demand"), zkusíme další.
 // Každý model má vlastní kapacitu, takže nával na jednom většinou netrápí ostatní.
 const ZALOZNI_MODELY = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash'];
@@ -79,7 +83,7 @@ export default async function handler(req, res) {
         };
 
         if (systemPrompt) {
-            payload.system_instruction = { parts: [{ text: systemPrompt }] };
+            payload.system_instruction = { parts: [{ text: systemPrompt + '\n' + PRAVIDLO_JAZYKA }] };
         }
 
         if (useJson) {
